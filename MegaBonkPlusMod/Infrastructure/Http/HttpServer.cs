@@ -56,6 +56,9 @@ public class HttpServer
         {
             try
             {
+                // Wine's HTTP.sys emulation throws on writes to aborted client connections;
+                // surface them as normal write failures instead of tearing down the listener.
+                _listener.IgnoreWriteExceptions = true;
                 _listener.Start();
                 ModLogger.LogInfo($"HttpServer listening on http://localhost:{ModConfig.WebServerPort.Value}/");
             }
@@ -68,44 +71,21 @@ public class HttpServer
 
             while (_isRunning)
             {
-                var context = await _listener.GetContextAsync();
-                ModLogger.LogHttp($"[{context.Request.HttpMethod}] {context.Request.Url.AbsolutePath}");
-
+                HttpListenerContext context;
                 try
                 {
-                    if (_controllerRouter.HandleRequest(context))
-                    {
-                        ModLogger.LogHttp($"[HttpServer] Controller handled {context.Request.Url.AbsolutePath}");
-                        continue;
-                    }
+                    context = await _listener.GetContextAsync();
                 }
-                catch (Exception ex)
+                catch (Exception) when (!_isRunning)
                 {
-                    ModLogger.LogError($"[HttpServer] Controller crashed for {context.Request.Url.AbsolutePath}: {ex}");
-                    context.Response.StatusCode = 500;
-                    context.Response.Close();
-                    continue;
+                    break; // listener stopped
                 }
 
-                if (context.Request.HttpMethod == "GET")
-                {
-                    try
-                    {
-                        HandleEmbeddedRequest(context);
-                    }
-                    catch (Exception ex)
-                    {
-                        ModLogger.LogError(
-                            $"[HttpServer] Static file handler crashed for {context.Request.Url.AbsolutePath}: {ex}");
-                    }
-                }
-                else
-                {
-                    context.Response.StatusCode = 404;
-                    context.Response.Close();
-                }
+                ModLogger.LogHttp($"[{context.Request.HttpMethod}] {context.Request.Url.AbsolutePath}");
 
-                ModLogger.LogHttp($"[HttpServer] Finished request {context.Request.Url.AbsolutePath}");
+                // Handle the request off the accept loop: a slow or stalled response must not
+                // block accepting the remaining (parallel) browser requests.
+                _ = Task.Run(() => ProcessRequest(context));
             }
         }
         catch (Exception ex)
@@ -113,6 +93,48 @@ public class HttpServer
             if (_isRunning && ex is not ObjectDisposedException)
                 ModLogger.LogTrace($"HttpServer loop error: {ex}");
         }
+    }
+
+    private void ProcessRequest(HttpListenerContext context)
+    {
+        try
+        {
+            // Wine's HTTP.sys emulation does not reliably release reused keep-alive connections,
+            // so force "Connection: close" for every response.
+            context.Response.KeepAlive = false;
+
+            if (_controllerRouter.HandleRequest(context))
+            {
+                ModLogger.LogHttp($"[HttpServer] Controller handled {context.Request.Url.AbsolutePath}");
+                return;
+            }
+
+            if (context.Request.HttpMethod == "GET")
+            {
+                HandleEmbeddedRequest(context);
+            }
+            else
+            {
+                context.Response.StatusCode = 404;
+                CloseResponse(context);
+            }
+        }
+        catch (Exception ex)
+        {
+            ModLogger.LogError($"[HttpServer] Request handler crashed for {context.Request.Url.AbsolutePath}: {ex}");
+            try
+            {
+                context.Response.StatusCode = 500;
+            }
+            catch (Exception)
+            {
+                /* client already gone */
+            }
+
+            CloseResponse(context);
+        }
+
+        ModLogger.LogHttp($"[HttpServer] Finished request {context.Request.Url.AbsolutePath}");
     }
 
     private void HandleEmbeddedRequest(HttpListenerContext context)
@@ -129,27 +151,46 @@ public class HttpServer
                 if (resourceStream == null)
                 {
                     context.Response.StatusCode = 404;
-                    context.Response.Close();
                     return;
                 }
 
+                context.Response.StatusCode = 200;
                 context.Response.ContentType = GetMimeType(urlPath);
+                // Explicit length: without it the response is chunked and Wine's emulation
+                // leaves the connection in a state where later requests never arrive.
+                context.Response.ContentLength64 = resourceStream.Length;
                 resourceStream.CopyTo(context.Response.OutputStream);
             }
         }
         catch (Exception ex)
         {
             ModLogger.LogTrace($"Error serving file '{resourcePath}': {ex}");
-            context.Response.StatusCode = 500;
-            context.Response.Close();
+            try
+            {
+                context.Response.StatusCode = 500;
+            }
+            catch (Exception)
+            {
+                /* client already gone */
+            }
         }
         finally
         {
-            if (context.Response.OutputStream.CanWrite) context.Response.OutputStream.Close();
+            // Response.Close() closes the output stream; close exactly once (the old double
+            // close raced on Wine and left connections dangling).
+            CloseResponse(context);
+        }
+    }
 
-            if (context.Response is not null && context.Response.StatusCode != 404) context.Response.Close();
-
-            ModLogger.LogTrace($"Response sent for {context.Request.Url.AbsolutePath}");
+    private static void CloseResponse(HttpListenerContext context)
+    {
+        try
+        {
+            context.Response.Close();
+        }
+        catch (Exception)
+        {
+            /* client already gone */
         }
     }
 
